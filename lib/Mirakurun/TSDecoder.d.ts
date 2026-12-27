@@ -16,6 +16,9 @@ export default class TSDecoder extends stream.Writable {
     private _deadCount;
     constructor(opts: StreamOptions);
     _write(chunk: Buffer, encoding: string, callback: Function): void;
+    _writev(chunks: {
+        chunk: Buffer;
+    }[], callback: Function): void;
     _final(): void;
     private _spawn;
     private _dead;

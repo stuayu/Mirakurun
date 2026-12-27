@@ -27,10 +27,40 @@ import ChannelItem from "./ChannelItem";
 import TSFilter from "./TSFilter";
 import Client, { ProgramsQuery } from "../client";
 import { consumeTunerStderr, isBonRecTestStartupError, isRemoteStartupError } from "./tunerStderr";
+import type DvbDevice from "./dvb/DvbDevice";
+import { parseDvbv5ZapCommand } from "./dvb/dvbv5-zap";
+import { DvbChannels, findChannelParams, loadChannelsConf, readChannelsConf } from "./dvb/DvbChannelConf";
 
 // 選局に時間がかかるチューナーでは、プロセスの再起動間隔も長くなるため、
 // 連続異常終了の判定はこの時間内の失敗だけを対象にする。
 const PROCESS_FAILURE_WINDOW = 60 * 1000;
+
+/** 出力をまとめて書き出すまでに保留する入力の上限 (バイト数とミリ秒) */
+const FLUSH_BYTES = 128 * 1024;
+const FLUSH_INTERVAL = 50;
+
+/** 最後のユーザーが終了してから、チューナーを止めるまでの時間 (ミリ秒) */
+const END_STREAM_DELAY = 3000;
+/** DVB デバイスを直接操作する場合に、止めてから frontend を閉じるまでの時間 (ミリ秒) */
+const DVB_CLOSE_DELAY = 1000;
+/** DVB デバイスの読み出しに失敗した場合に、閉じてから選局し直すまでの時間 (ミリ秒。コマンドのプロセスが終了した場合と同じ) */
+const DVB_RESPAWN_DELAY = 1000;
+/** DVB デバイスを開けない場合のうち、デバイスがないことを示すエラー */
+const DVB_MISSING_DEVICE_ERRORS = ["ENOENT", "ENODEV", "ENXIO"];
+
+// koffi (FFI) は DVB デバイスを直接操作するチューナーがある場合だけ読み込む
+let dvbDeviceClass: typeof DvbDevice | null;
+function loadDvbDevice(): typeof DvbDevice | null {
+    if (dvbDeviceClass === undefined) {
+        try {
+            dvbDeviceClass = (require("./dvb/DvbDevice") as typeof import("./dvb/DvbDevice")).default;
+        } catch (err) {
+            log.warn("TunerDevice: DVB device direct access is unavailable (%s)", err.message);
+            dvbDeviceClass = null;
+        }
+    }
+    return dvbDeviceClass;
+}
 
 interface User extends common.User {
     _stream?: TSFilter;
@@ -58,6 +88,26 @@ export default class TunerDevice extends EventEmitter {
 
     private _users = new Set<User>();
 
+    // 書き出しを保留している入力のバイト数と、保留の期限のタイマー
+    private _pendingBytes = 0;
+    private _flushTimer: NodeJS.Timeout = null;
+    private _flushUsersBound = this._flushUsers.bind(this);
+
+    // spawn してから最初の入力までの時間を計測するための spawn 時刻 (0 は計測済み)
+    private _spawnedAt = 0;
+
+    private _endStreamTimer: NodeJS.Timeout = null;
+
+    // dvbv5-zap のコマンドの代わりに、DVB デバイスを直接操作する場合
+    private _dvb: DvbDevice = null;
+    private _dvbChannelsConfPath: string = null;
+    private _dvbChannelByFrequency = false;
+    // DVB デバイスで選局してから止めるまでの間 (コマンドのプロセスがある間に相当)
+    private _dvbActive = false;
+    // 選局の途中で止めた場合に、選局の結果を無視するための世代
+    private _dvbGeneration = 0;
+    private _dvbCloseTimer: NodeJS.Timeout = null;
+
     private _isAvailable = true;
     private _isRemote = false;
     private _isFault = false;
@@ -70,6 +120,9 @@ export default class TunerDevice extends EventEmitter {
     constructor(private _index: number, private _config: apid.ConfigTunersItem) {
         super();
         this._isRemote = !!this._config.remoteMirakurunHost;
+        if (this._isRemote === false && this._config.disableDvbDirect !== true) {
+            this._initDvb();
+        }
         Event.emit("tuner", "create", this.toJSON());
         log.debug("TunerDevice#%d initialized", this._index);
     }
@@ -135,6 +188,10 @@ export default class TunerDevice extends EventEmitter {
         return this._isFault;
     }
 
+    private get _isRunning(): boolean {
+        return this._dvbActive || this._stream !== null;
+    }
+
     getPriority(): number {
         let priority = -2;
 
@@ -174,31 +231,34 @@ export default class TunerDevice extends EventEmitter {
             throw new Error(util.format("TunerDevice#%d is not available", this._index));
         }
 
-        if (!channel && !this._stream) {
+        if (!channel && !this._isRunning) {
             throw new Error(util.format("TunerDevice#%d has not stream", this._index));
         }
 
+        let spawning: Promise<void> = null;
         if (channel) {
             if (this._config.types.includes(channel.type) === false) {
                 throw new Error(util.format("TunerDevice#%d is not supported for channel type `%s`", this._index, channel.type));
             }
 
-            if (this._stream) {
+            if (this._isRunning) {
                 if (channel.channel !== this._channel.channel) {
                     if (user.priority <= this.getPriority()) {
                         throw new Error(util.format("TunerDevice#%d has higher priority user", this._index));
                     }
 
+                    this._clearEndStreamTimer();
                     await this._kill(true);
-                    this._spawn(channel);
+                    spawning = this._spawn(channel);
                 }
             } else {
-                this._spawn(channel);
+                spawning = this._spawn(channel);
             }
         }
 
         log.info("TunerDevice#%d streaming to user `%s` (priority=%d)", this._index, user.id, user.priority);
 
+        this._clearEndStreamTimer();
         user._stream = stream;
         this._users.add(user);
         if (stream.closed === true) {
@@ -208,6 +268,18 @@ export default class TunerDevice extends EventEmitter {
         }
 
         this._updated();
+
+        // DVB デバイスを直接選局する間に、ユーザーのいないチューナーとして他の要求に横取りされないよう、ユーザーを加えてから待つ
+        if (spawning !== null) {
+            try {
+                await spawning;
+            } catch (err) {
+                if (this._users.has(user)) {
+                    this.endStream(user);
+                }
+                throw err;
+            }
+        }
     }
 
     endStream(user: User): void {
@@ -217,11 +289,14 @@ export default class TunerDevice extends EventEmitter {
         this._users.delete(user);
 
         if (this._users.size === 0) {
-            setTimeout(() => {
-                if (this._users.size === 0 && this._process) {
+            // 他のユーザーが使い始めた後に、前のタイマーでチューナーを止めないよう 1 つだけ保持する
+            this._clearEndStreamTimer();
+            this._endStreamTimer = setTimeout(() => {
+                this._endStreamTimer = null;
+                if (this._users.size === 0 && this._isRunning) {
                     this._kill(true).catch(log.error);
                 }
-            }, 3000);
+            }, END_STREAM_DELAY);
         }
 
         log.info("TunerDevice#%d end streaming to user `%s` (priority=%d)", this._index, user.id, user.priority);
@@ -248,7 +323,52 @@ export default class TunerDevice extends EventEmitter {
         return programs;
     }
 
-    private _spawn(ch: ChannelItem): void {
+    private _clearEndStreamTimer(): void {
+        clearTimeout(this._endStreamTimer);
+        this._endStreamTimer = null;
+    }
+
+    /** dvbv5-zap のコマンドを解釈できる場合は、DVB デバイスを直接操作する */
+    private _initDvb(): void {
+        let options: ReturnType<typeof parseDvbv5ZapCommand>;
+        try {
+            options = parseDvbv5ZapCommand(this._config.command, this._config.dvbDevicePath);
+            if (options === null) {
+                return;
+            }
+            // 読めないチャンネル設定ファイルでは選局のたびに失敗するため、先に読んで確かめる
+            loadChannelsConf(options.channelsConfPath);
+        } catch (err) {
+            // dvbv5-zap なのにコマンドを実行する場合は、選局が遅くなるため警告する
+            log.warn("TunerDevice#%d uses the command instead of DVB device direct access (%s)", this._index, err.message);
+            return;
+        }
+
+        const DvbDeviceClass = loadDvbDevice();
+        if (DvbDeviceClass === null) {
+            return;
+        }
+
+        this._dvb = new DvbDeviceClass(options);
+        this._dvbChannelsConfPath = options.channelsConfPath;
+        this._dvbChannelByFrequency = options.channelByFrequency;
+        this._dvb.on("data", this._streamOnData.bind(this));
+        this._dvb.on("overflow", () => {
+            log.warn("TunerDevice#%d DVB device buffer overflow", this._index);
+        });
+        this._dvb.on("error", this._dvbOnError.bind(this));
+
+        log.info("TunerDevice#%d uses DVB device %s directly (frontend=%d, demux=%d)", this._index, this._dvb.path, options.frontend, options.demux);
+    }
+
+    private async _spawn(ch: ChannelItem): Promise<void> {
+        if (this._dvb !== null) {
+            return this._spawnDvb(ch);
+        }
+        return this._spawnCommand(ch);
+    }
+
+    private async _spawnCommand(ch: ChannelItem): Promise<void> {
         log.debug("TunerDevice#%d spawn...", this._index);
 
         if (this._process) {
@@ -284,6 +404,7 @@ export default class TunerDevice extends EventEmitter {
         const isBonRecTest = /(?:^|[\\/])BonRecTest(?:\.exe)?$/i.test(parsed.command);
 
         this._process = child_process.spawn(parsed.command, parsed.args);
+        this._spawnedAt = Date.now();
         this._command = cmd;
         this._channel = ch;
 
@@ -316,6 +437,17 @@ export default class TunerDevice extends EventEmitter {
 
         this._process.once("exit", () => this._exited = true);
 
+        // 起動に失敗した場合は "error" の後に "close" も発生するため、後処理は 1 回だけにする
+        let ended = false;
+        const end = () => {
+            if (ended) {
+                return;
+            }
+            ended = true;
+            this._end();
+            setTimeout(this._release.bind(this), this._config.dvbDevicePath ? 1000 : 100);
+        };
+
         let processFailureReported = false;
         let bonRecTestStartupFailed = false;
         let remoteStartupFailed = false;
@@ -344,8 +476,7 @@ export default class TunerDevice extends EventEmitter {
             log.fatal("TunerDevice#%d process error `%s` (pid=%d)", this._index, err.name, this._process.pid);
 
             reportProcessFailure();
-            this._end();
-            setTimeout(this._release.bind(this), this._config.dvbDevicePath ? 1000 : 100);
+            end();
         });
 
         this._process.once("close", (code, signal) => {
@@ -369,8 +500,7 @@ export default class TunerDevice extends EventEmitter {
                 // consecutive failures through reportProcessFailure().
                 reportProcessFailure();
             }
-            this._end();
-            setTimeout(this._release.bind(this), this._config.dvbDevicePath ? 1000 : 100);
+            end();
         });
 
         let stderrBuffer = "";
@@ -402,16 +532,160 @@ export default class TunerDevice extends EventEmitter {
         log.info("TunerDevice#%d process has spawned by command `%s` (pid=%d)", this._index, cmd, this._process.pid);
     }
 
+    private async _spawnDvb(ch: ChannelItem): Promise<void> {
+        log.debug("TunerDevice#%d tune...", this._index);
+
+        if (this._dvbActive) {
+            throw new Error(util.format("TunerDevice#%d has stream", this._index));
+        }
+
+        clearTimeout(this._dvbCloseTimer);
+        this._dvbCloseTimer = null;
+
+        this._dvbActive = true;
+        this._command = `${this._dvb.path} ${ch.channel}`;
+        this._channel = ch;
+        this._spawnedAt = Date.now();
+        this._updated();
+
+        const generation = ++this._dvbGeneration;
+        let channels: DvbChannels;
+        try {
+            channels = await readChannelsConf(this._dvbChannelsConfPath);
+        } catch (err) {
+            // 起動後にチャンネル設定ファイルを読めなくなった場合は、その選局だけコマンドを実行する (次の選局で読み直す)
+            return this._spawnCommandInsteadOfDvb(ch, generation, err);
+        }
+
+        try {
+            // 設定を読む間に止めた場合は、止めた側で後処理している
+            if (generation !== this._dvbGeneration) {
+                return;
+            }
+            await this._dvb.start(findChannelParams(channels, ch.channel, this._dvbChannelsConfPath, this._dvbChannelByFrequency));
+        } catch (err) {
+            // 選局の途中で止めた場合は、止めた側で後処理している
+            if (generation === this._dvbGeneration) {
+                log.error("TunerDevice#%d failed to tune by DVB device `%s`", this._index, err.message);
+
+                // コマンドを起動できない場合と同じく、デバイスがない場合だけ数える
+                if (err.syscall === "open" && DVB_MISSING_DEVICE_ERRORS.includes(err.code)) {
+                    ++this._fatalCount;
+                    if (this._fatalCount >= 3) {
+                        log.fatal("TunerDevice#%d has something fault! **RESTART REQUIRED** after fix it.", this._index);
+                        this._isFault = true;
+                    }
+                } else {
+                    this._fatalCount = 0;
+                }
+
+                // 選局の間に合流したユーザーも終了させる
+                ++this._dvbGeneration;
+                this._closing = true;
+                this._end();
+                await this._dvb.close().catch(log.error);
+                this._release();
+            }
+            throw err;
+        }
+
+        if (generation === this._dvbGeneration) {
+            this._fatalCount = 0;
+            log.info("TunerDevice#%d has tuned by DVB device %s (channel=%s) in %dms", this._index, this._dvb.path, ch.channel, Date.now() - this._spawnedAt);
+        }
+    }
+
+    private async _spawnCommandInsteadOfDvb(ch: ChannelItem, generation: number, err: Error): Promise<void> {
+        // 設定を読む間に止めた場合は、止めた側で後処理している (後から始めた選局の frontend を閉じないよう、閉じる前に確かめる)
+        if (generation !== this._dvbGeneration) {
+            return;
+        }
+        log.warn("TunerDevice#%d uses the command for this tuning because the channels file can not be used (%s)", this._index, err.message);
+        // コマンドが DVB デバイスを開けるよう、frontend を閉じる
+        await this._dvb.close().catch(log.error);
+        // 閉じる間に止めた場合は、止めた側で後処理している
+        if (generation !== this._dvbGeneration) {
+            return;
+        }
+
+        this._dvbActive = false;
+        try {
+            await this._spawnCommand(ch);
+        } catch (err) {
+            // 選局に失敗した場合と同じく、選局の間に合流したユーザーも終了させる
+            this._closing = true;
+            this._end();
+            this._release();
+            throw err;
+        }
+    }
+
+    private _dvbOnError(err: Error): void {
+        log.error("TunerDevice#%d DVB device read error `%s`", this._index, err.message);
+
+        // 止めている途中であれば、止めた側で後処理している
+        if (this._dvbActive === false || this._closing === true) {
+            return;
+        }
+
+        // 開き直して選局し直す (ユーザーが残っている場合)
+        const generation = ++this._dvbGeneration;
+        this._isAvailable = false;
+        this._updated();
+        this._dvb.close().catch(log.error).then(() => {
+            // 閉じる間に止めた場合は、止めた側で後処理している
+            if (generation !== this._dvbGeneration) {
+                return;
+            }
+            this._end();
+
+            // 読み出しに失敗し続ける場合に、待たずに選局し直し続けないよう、待ってから選局し直す
+            setTimeout(() => {
+                // 待つ間に止めた場合は、止めた側で後処理している
+                if (generation !== this._dvbGeneration) {
+                    return;
+                }
+                this._release();
+            }, DVB_RESPAWN_DELAY);
+        });
+    }
+
     private _streamOnData(chunk: Buffer): void {
+        if (this._spawnedAt !== 0) {
+            log.debug("TunerDevice#%d received first data in %dms after spawn", this._index, Date.now() - this._spawnedAt);
+            this._spawnedAt = 0;
+        }
+
+        // 入力のたびに書き出さず、全ストリームの出力をまとめて書き出す (書き出しの回数を減らすため)
+        // (選局や合流の直後に最初の出力を遅らせないよう、出力を始めるまでは TSFilter がすぐに書き出す)
         for (const user of this._users) {
-            user._stream.write(chunk);
+            user._stream.write(chunk, true);
+        }
+
+        this._pendingBytes += chunk.length;
+        if (this._pendingBytes >= FLUSH_BYTES) {
+            this._flushUsers();
+        } else if (this._flushTimer === null) {
+            this._flushTimer = setTimeout(this._flushUsersBound, FLUSH_INTERVAL);
+        }
+    }
+
+    private _flushUsers(): void {
+        clearTimeout(this._flushTimer);
+        this._flushTimer = null;
+        this._pendingBytes = 0;
+
+        for (const user of this._users) {
+            user._stream.flush();
         }
     }
 
     private _end(): void {
+        this._flushUsers();
+
         this._isAvailable = false;
 
-        this._stream.removeAllListeners("data");
+        this._stream?.removeAllListeners("data");
 
         if (this._closing === true) {
             for (const user of this._users) {
@@ -426,7 +700,7 @@ export default class TunerDevice extends EventEmitter {
     private async _kill(close: boolean): Promise<void> {
         log.debug("TunerDevice#%d kill...", this._index);
 
-        if (!this._process || !this._process.pid) {
+        if (this._dvbActive === false && (!this._process || !this._process.pid)) {
             throw new Error(util.format("TunerDevice#%d has not process", this._index));
         } else if (this._closing) {
             log.debug("TunerDevice#%d return because it is closing", this._index);
@@ -438,6 +712,17 @@ export default class TunerDevice extends EventEmitter {
         this._closing = close;
 
         this._updated();
+
+        const killedAt = Date.now();
+        if (this._dvbActive) {
+            // 選局し直す場合に備えて、frontend は開いたまま配信だけを止める
+            ++this._dvbGeneration;
+            await this._dvb.stopStream().catch(log.error);
+            this._end();
+            this._release();
+            log.debug("TunerDevice#%d released in %dms after kill", this._index, Date.now() - killedAt);
+            return;
+        }
 
         await new Promise<void>(resolve => {
             this.once("release", resolve);
@@ -488,6 +773,7 @@ export default class TunerDevice extends EventEmitter {
                 this._process.kill("SIGTERM");
             }
         });
+        log.debug("TunerDevice#%d released in %dms after kill", this._index, Date.now() - killedAt);
     }
 
     private _release(): void {
@@ -499,19 +785,38 @@ export default class TunerDevice extends EventEmitter {
             this._stream.removeAllListeners();
         }
 
+        const dvbReleased = this._dvbActive;
         this._command = null;
         this._process = null;
         this._stream = null;
+        this._dvbActive = false;
 
         if (this._closing === false && this._users.size !== 0) {
             log.warn("TunerDevice#%d respawning because request has not closed", this._index);
             ++status.errorCount.tunerDeviceRespawn;
 
-            this._spawn(this._channel);
+            // 残ったユーザーが使い続けるため、_end() で使用不可にしたチューナーを戻す (他のユーザーも合流できるように)
+            if (this._isFault === false) {
+                this._isAvailable = true;
+            }
+
+            this._spawn(this._channel).catch(err => {
+                log.error("TunerDevice#%d respawn failed `%s`", this._index, err.message);
+
+                // DVB デバイスの選局に失敗した場合は _spawnDvb() の中で後処理しているため、コマンドを起動できずにユーザーが残った場合だけ終了させる
+                if (this._isRunning === false && this._users.size !== 0 && this._closing === false) {
+                    this._closing = true;
+                    this._end();
+                    this._release();
+                }
+            });
             return;
         }
 
-        this._fatalCount = 0;
+        // DVB デバイスを直接操作する場合は、選局に成功した時点で戻す (選局の失敗を数え続けるため)
+        if (dvbReleased === false) {
+            this._fatalCount = 0;
+        }
         this._lastProcessFailureAt = 0;
         this._channel = null;
         this._users.clear();
@@ -523,6 +828,16 @@ export default class TunerDevice extends EventEmitter {
         this._closing = false;
         this._terminationRequested = false;
         this._exited = false;
+
+        if (this._dvb !== null && this._dvb.isOpen) {
+            clearTimeout(this._dvbCloseTimer);
+            this._dvbCloseTimer = setTimeout(() => {
+                this._dvbCloseTimer = null;
+                if (this._dvbActive === false) {
+                    this._dvb.close().catch(log.error);
+                }
+            }, DVB_CLOSE_DELAY);
+        }
 
         this.emit("release");
 

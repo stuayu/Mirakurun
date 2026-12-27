@@ -13,7 +13,6 @@ test.*
 .DS_Store
 local_config/*.yml
 local_data/*
-package-lock.json
 /bin/daemon
 .codegraph
 BonDriver

@@ -1,0 +1,64 @@
+export declare const DTV: {
+    readonly TUNE: 1;
+    readonly FREQUENCY: 3;
+    readonly BANDWIDTH_HZ: 5;
+    readonly INVERSION: 6;
+    readonly SYMBOL_RATE: 8;
+    readonly DELIVERY_SYSTEM: 17;
+    readonly ISDBT_PARTIAL_RECEPTION: 18;
+    readonly ISDBT_SOUND_BROADCASTING: 19;
+    readonly ISDBT_SB_SUBCHANNEL_ID: 20;
+    readonly ISDBT_SB_SEGMENT_IDX: 21;
+    readonly ISDBT_SB_SEGMENT_COUNT: 22;
+    readonly ISDBT_LAYERA_FEC: 23;
+    readonly ISDBT_LAYERA_MODULATION: 24;
+    readonly ISDBT_LAYERA_SEGMENT_COUNT: 25;
+    readonly ISDBT_LAYERA_TIME_INTERLEAVING: 26;
+    readonly ISDBT_LAYERB_FEC: 27;
+    readonly ISDBT_LAYERB_MODULATION: 28;
+    readonly ISDBT_LAYERB_SEGMENT_COUNT: 29;
+    readonly ISDBT_LAYERB_TIME_INTERLEAVING: 30;
+    readonly ISDBT_LAYERC_FEC: 31;
+    readonly ISDBT_LAYERC_MODULATION: 32;
+    readonly ISDBT_LAYERC_SEGMENT_COUNT: 33;
+    readonly ISDBT_LAYERC_TIME_INTERLEAVING: 34;
+    readonly GUARD_INTERVAL: 38;
+    readonly TRANSMISSION_MODE: 39;
+    readonly ISDBT_LAYER_ENABLED: 41;
+    readonly STREAM_ID: 42;
+    readonly LNA: 61;
+};
+export declare const INVERSION_AUTO = 2;
+export declare const FEC_AUTO = 9;
+export declare const QAM_AUTO = 6;
+export declare const GUARD_INTERVAL_AUTO = 4;
+export declare const TRANSMISSION_MODE_AUTO = 2;
+export declare const INTERLEAVING_AUTO = 1;
+export declare const SYS: {
+    readonly DVBS: 5;
+    readonly DVBS2: 6;
+    readonly ISDBT: 8;
+    readonly ISDBS: 9;
+    readonly TURBO: 17;
+};
+export declare const SATELLITE_SYSTEMS: readonly number[];
+export declare const SEC_VOLTAGE: {
+    readonly V13: 0;
+    readonly V18: 1;
+    readonly OFF: 2;
+};
+export declare const SEC_TONE: {
+    readonly ON: 0;
+    readonly OFF: 1;
+};
+export declare const SEC_MINI: {
+    readonly A: 0;
+    readonly B: 1;
+};
+export declare const LNA_AUTO = 4294967295;
+export declare const DMX_IN_FRONTEND = 0;
+export declare const DMX_OUT_TS_TAP = 2;
+export declare const DMX_PES_OTHER = 20;
+export declare const DMX_IMMEDIATE_START = 4;
+export declare const PID_ALL = 8192;
+export declare const MAX_DTV_STATS = 4;

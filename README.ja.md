@@ -15,6 +15,86 @@
 
 [**English**](README.md) | [**日本語**](README.ja.md)
 
+## stuayu版について
+
+`stuayu-main` は[本家の4.3.0](CHANGELOG.md)を取り込んだ開発ブランチです。Windowsサービスとしての起動に対応しています。サービス単位の配信では、BonDriverごとに物理チャンネル番号が異なっていても、同じサービスを受信できる別のチューナーを選べます。
+
+**クライアントの互換性**　サービスAPIの `channel` は配列です。単一のオブジェクトを想定したクライアントは、[API定義](api.yml)に合わせて複数の候補を扱う必要があります。
+
+Linuxでは、対応する `dvbv5-zap` 設定でDVBデバイスを直接操作します。従来どおり外部コマンドで選局するには、[チューナー設定](doc/Configuration.ja.md)で対象のチューナーに `disableDvbDirect: true` を指定してください。
+
+### ソースからのビルド
+
+Node.js 24以上を使用してください。npmとDockerのバッジは本家の配布物を示しています。
+
+```sh
+git clone --recurse-submodules --branch stuayu-main https://github.com/stuayu/Mirakurun.git
+cd Mirakurun
+npm ci
+npm run build
+npm test
+```
+
+[設定](doc/Configuration.ja.md)を確認し、Linuxでは `npm start`、Windowsでは管理者権限のターミナルで `npm run start.win32` を実行します。既定のポートでは [Web UI](http://127.0.0.1:40772/) にアクセスできます。
+
+<a id="windows-service"></a>
+
+### Windowsサービスへの登録
+
+通常は `npm ci` で `node-windows` もインストールされます。読み込みに失敗した場合は、次のコマンドでグローバル版をリンクしてください。
+```powershell
+npm install -g node-windows@1.0.0-beta.8
+npm link node-windows
+```
+
+その上で、管理者権限のターミナルから実行してください。
+```powershell
+npm run install-win-service   # インストール実行
+npm run uninstall-win-service # アンインストール実行
+npm run status-win-service    # 登録状況と実行環境の確認 (管理者権限不要)
+```
+
+インストール時に**サービスを動かすユーザー名とパスワード**を聞かれます。
+既定はログオン中のユーザーで、そのまま Enter を押して構いません
+(パスワードの入力は伏せ字になり、Windows のサービス設定へ渡す以外の用途には使いません)。
+
+* **ログオン中のユーザーの権限でサービスを動かします。**
+  LocalSystem はセッション 0 で動くため、ユーザー環境に置いた BonDriver・録画コマンド・設定へ手が届きません
+* Microsoft アカウントでサインインしていてパスワードを持たない場合は、
+  ローカルアカウントに切り替えてパスワードを設定してから実行してください。
+  どうしても LocalSystem で動かす場合は `--system` を付けます
+* 指定したアカウントには**録画データ・ログ出力先への書き込み権限**が必要です
+  (「サービスとしてログオン」権限は登録時に自動で付与されます)
+* `tuners.yml` に絶対パスで書かれた BonDriver・デコーダのディレクトリと node のディレクトリは、
+  サービス専用の `Path` へ自動で追加されます (サービスはユーザースコープの PATH を参照できないため)
+
+```powershell
+node bin/install-win-service.js --user=".\<ユーザー名>" # 別のアカウントで動かす
+node bin/install-win-service.js --system                # LocalSystem で動かす
+```
+
+管理画面からの再起動 (`PUT /api/restart`) はサービスとして動かしている場合も使えます。
+サービスラッパがプロセスの終了を検知して起動し直します。
+
+1 台で複数の Mirakurun を動かす場合は `--name` でサービスの表示名を変えられます。
+アンインストール・状況確認でも同じ `--name` を渡してください。
+```powershell
+node bin/install-win-service.js --name="Mirakurun Sub"
+node bin/uninstall-win-service.js --name="Mirakurun Sub"
+node bin/status-win-service.js --name="Mirakurun Sub"
+```
+
+### 利用方法の例
+
+旧版では [EPGStation の dev ブランチ](https://github.com/stuayu/EPGStation/tree/dev) と [BonDriver_mirakc](https://github.com/stuayu/BonDriver_mirakc) の `Service_Split=1` の組み合わせ、および本家版 KonomiTV で動作報告があります。今回の更新後の実機動作は未確認です。
+
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> EPGStation -> BonDriver_EPGStation -> TVTest<br>
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> EPGStation -> [EPGStationの録画を見る](https://github.com/daig0rian/epcltvapp) -> 家庭のテレビ<br>
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> [Kodi](https://kodi.tv/) -> 家庭のテレビ<br>
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> BonDriver_mirakc(チャンネルストリーム) -> EDCB<br>
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> BonDriver_mirakc(サービスストリーム) -> TVTest<br>
+  * 各種チューナー -> (BonDriverProxyEx) -> Mirakurun -> KonomiTV<br>
+
 ## Docker
 
 [![dockeri.co](https://dockeri.co/image/chinachu/mirakurun)][docker-url]

@@ -39,6 +39,9 @@ interface TSFilterOptions {
 
 const PACKET_SIZE = 188;
 
+/** 出力をコピーせずに書き出す、送信待ちのバイト数の上限 */
+const MAX_PENDING_BYTES_WITHOUT_COPY = 1024 * 1024;
+
 const PROVIDE_PIDS = [
     0x0000, // PAT
     0x0001, // CAT
@@ -119,6 +122,19 @@ export default class TSFilter extends EventEmitter {
     private _packet = Buffer.allocUnsafeSlow(PACKET_SIZE).fill(0);
     private _offset = -1;
     private _buffer: Buffer[] = [];
+    private _bufferBytes = 0;
+    // `_buffer` の要素が参照している元のメモリの大きさの合計 (送信待ちで抱え込むメモリの見積もり)
+    private _bufferSourceBytes = 0;
+    private _bufferLastSource: Buffer = null;
+    // 書き出せずに保持するため、コピー済みの `_buffer` の要素数
+    private _bufferRetainedCount = 0;
+    // 直前のパケットの PID と streamInfo
+    private _lastInfoPid = -1;
+    private _lastInfo: StreamInfo[string] = null;
+    // 出力する連続したパケットの範囲 (`_runSource[_runStart.._runEnd]`)
+    private _runSource: Buffer = null;
+    private _runStart = 0;
+    private _runEnd = 0;
     private _patsec = Buffer.allocUnsafeSlow(PACKET_SIZE - 4 - 1).fill(0); // TS header, pointer_field
     private _patCRC = Buffer.allocUnsafeSlow(4).fill(0);
 
@@ -139,6 +155,13 @@ export default class TSFilter extends EventEmitter {
     private _logoDataTimer: NodeJS.Timeout;
     private _provideEventLastDetectedAt = -1;
     private _provideEventTimeout: NodeJS.Timeout = null;
+    // 作成してから準備完了と最初の出力までの時間を計測するための作成時刻
+    private _createdAt = Date.now();
+    private _outputStarted = false;
+    // 準備ができてから PAT を保留したか、書き出したか (最初の PAT を書き出すまでは、最初の出力を遅らせないため保留しない)
+    // (準備ができる前に保留した PAT は、上限を超えて破棄される場合があるため数えない)
+    private _patBuffered = false;
+    private _patWritten = false;
 
     /** Number divisible by a multiple of 188 */
     private _maxBufferBytesBeforeReady: number = (() => {
@@ -237,22 +260,26 @@ export default class TSFilter extends EventEmitter {
         return this._closed;
     }
 
-    write(chunk: Buffer): void {
+    /**
+     * @param defer true の場合は出力を保留する (同じチューナーの全ストリームの出力をまとめて `flush()` するため)
+     * (準備ができてから最初の PAT を書き出すまでは、最初の出力を遅らせないため保留しない)
+     */
+    write(chunk: Buffer, defer = false): void {
         if (this._closed) {
             throw new Error("TSFilter has closed already");
         }
 
         let offset = 0;
         const length = chunk.length;
-        const packets: Buffer[] = [];
+        const parsingBuffers: Buffer[] = [];
 
         if (this._offset > 0) {
             if (length >= PACKET_SIZE - this._offset) {
                 offset = PACKET_SIZE - this._offset;
-                packets.push(Buffer.concat([
-                    this._packet.slice(0, this._offset),
-                    chunk.slice(0, offset)
-                ]));
+                this._processPacket(Buffer.concat([
+                    this._packet.subarray(0, this._offset),
+                    chunk.subarray(0, offset)
+                ]), 0, parsingBuffers);
                 this._offset = 0;
             } else {
                 chunk.copy(this._packet, this._offset);
@@ -271,24 +298,67 @@ export default class TSFilter extends EventEmitter {
             }
 
             if (length - offset >= PACKET_SIZE) {
-                packets.push(chunk.slice(offset, offset + PACKET_SIZE));
+                this._processPacket(chunk, offset, parsingBuffers);
             } else {
                 chunk.copy(this._packet, 0, offset);
                 this._offset = length - offset;
             }
         }
 
-        this._processPackets(packets);
+        this._flushRun();
 
-        if (this._buffer.length !== 0) {
-            if (this._ready && this._output.writableLength < this._output.writableHighWaterMark) {
-                this._output.write(Buffer.concat(this._buffer));
-                this._buffer.length = 0;
-            } else {
-                const head = this._buffer.length - (this._maxBufferBytesBeforeReady / PACKET_SIZE);
-                if (head > 0) {
-                    this._buffer.splice(0, head);
-                }
+        if (parsingBuffers.length !== 0) {
+            setImmediate(() => {
+                if (this._closed) { return; }
+                this._parser.write(parsingBuffers);
+                parsingBuffers.length = 0;
+            });
+        }
+
+        if (defer === false || (this._ready && this._patWritten === false)) {
+            this.flush();
+        }
+    }
+
+    /** 保留している出力を書き出す (書き出せない間は保持し、上限を超えた分を古いパケットから破棄する) */
+    flush(): void {
+        if (this._closed || this._buffer.length === 0) {
+            return;
+        }
+
+        if (this._ready && this._output.writableLength < this._output.writableHighWaterMark) {
+            this._writeBuffer();
+            return;
+        }
+
+        // 入力のチャンクを参照したまま保持すると、出力しないパケットの分までメモリを抱え込むため、保持する分はコピーする
+        // (他のサービスのストリームと共有しているチャンクには書き込まない)
+        if (this._bufferRetainedCount < this._buffer.length) {
+            const retained = Buffer.concat(this._buffer.splice(this._bufferRetainedCount));
+            this._buffer.push(retained);
+            this._bufferRetainedCount = this._buffer.length;
+            this._bufferSourceBytes = this._bufferBytes;
+            this._bufferLastSource = null;
+        }
+
+        // 上限を超えた分を古いパケットから破棄する
+        let excess = this._bufferBytes - this._maxBufferBytesBeforeReady;
+        if (excess > 0) {
+            // 最初の PAT を書き出す前は、保留した PAT も破棄した可能性があるため、次の PAT を保留するまでは PAT を書き出したとしない
+            // (最初の PAT を書き出した後は、最初の出力を遅らせないための判定には使わないため戻さない)
+            if (this._patWritten === false) {
+                this._patBuffered = false;
+            }
+            this._bufferBytes -= excess;
+            this._bufferSourceBytes = this._bufferBytes;
+            let head = 0;
+            while (this._buffer[head].length <= excess) {
+                excess -= this._buffer[head++].length;
+            }
+            this._buffer.splice(0, head);
+            this._bufferRetainedCount -= head;
+            if (excess > 0) {
+                this._buffer[0] = this._buffer[0].subarray(excess);
             }
         }
     }
@@ -301,110 +371,178 @@ export default class TSFilter extends EventEmitter {
         this._close();
     }
 
-    private _processPackets(packets: Buffer[]): void {
-        const parsingBuffers: Buffer[] = [];
+    /** `source[offset..offset + PACKET_SIZE]` のパケットを処理する (必要な場合以外は切り出さない) */
+    private _processPacket(source: Buffer, offset: number, parsingBuffers: Buffer[]): void {
+        const header1 = source[offset + 1];
+        const pid = ((header1 & 0x1F) << 8) | source[offset + 2];
 
-        for (let packet of packets) {
-            const pid = packet.readUInt16BE(1) & 0x1FFF;
-
-            // tsmf
-            if (this._tsmfEnableTsmfSplit) {
-                if (pid === 0x002F) {
-                    const tsmfFlameSync = packet.readUInt16BE(4) & 0x1FFF;
-                    if (tsmfFlameSync !== 0x1A86 && tsmfFlameSync !== 0x0579) {
-                        continue;
-                    }
-
-                    this._tsmfRelativeStreamNumber = [];
-                    for (let i = 0; i < 26; i++) {
-                        this._tsmfRelativeStreamNumber.push((packet[73 + i] & 0xf0) >> 4);
-                        this._tsmfRelativeStreamNumber.push(packet[73 + i] & 0x0f);
-                    }
-
-                    this._tsmfSlotCounter = 0;
-                    continue;
+        // tsmf
+        if (this._tsmfEnableTsmfSplit) {
+            if (pid === 0x002F) {
+                const tsmfFlameSync = source.readUInt16BE(offset + 4) & 0x1FFF;
+                if (tsmfFlameSync !== 0x1A86 && tsmfFlameSync !== 0x0579) {
+                    return;
                 }
 
-                if (this._tsmfSlotCounter < 0 || this._tsmfSlotCounter > 51) {
-                    continue;
+                this._tsmfRelativeStreamNumber = [];
+                for (let i = 0; i < 26; i++) {
+                    this._tsmfRelativeStreamNumber.push((source[offset + 73 + i] & 0xf0) >> 4);
+                    this._tsmfRelativeStreamNumber.push(source[offset + 73 + i] & 0x0f);
                 }
 
-                this._tsmfSlotCounter++;
-
-                if (this._tsmfRelativeStreamNumber[this._tsmfSlotCounter - 1] !== this._tsmfTsNumber) {
-                    continue;
-                }
+                this._tsmfSlotCounter = 0;
+                return;
             }
 
-            // NULL
-            if (pid === 0x1FFF) {
-                continue;
+            if (this._tsmfSlotCounter < 0 || this._tsmfSlotCounter > 51) {
+                return;
             }
 
-            // transport_error_indicator
-            if ((packet[1] & 0x80) >> 7 === 1) {
+            this._tsmfSlotCounter++;
+
+            if (this._tsmfRelativeStreamNumber[this._tsmfSlotCounter - 1] !== this._tsmfTsNumber) {
+                return;
+            }
+        }
+
+        // NULL
+        if (pid === 0x1FFF) {
+            return;
+        }
+
+        // transport_error_indicator
+        if ((header1 & 0x80) !== 0) {
+            if (this.streamInfo[pid]) {
+                ++this.streamInfo[pid].drop;
+            }
+            return;
+        }
+
+        // parse
+        if (pid === 0) {
+            const targetStart = source[offset + 7] + 4;
+            if (targetStart + 4 > 188) {
+                // out of range. this packet is broken.
                 if (this.streamInfo[pid]) {
                     ++this.streamInfo[pid].drop;
                 }
-                continue;
+                return; // drop
             }
+            if (this._patCRC.compare(source, offset + targetStart, offset + targetStart + 4) !== 0) {
+                source.copy(this._patCRC, 0, offset + targetStart, offset + targetStart + 4);
+                parsingBuffers.push(source.subarray(offset, offset + PACKET_SIZE));
+            }
+        } else if (
+            // EIT の結果を EPG に書き込むのはネットワークごとに 1 つのフィルターだけなので、他のフィルターでは解析しない
+            // (書き込むフィルターが閉じると status.epg が false に戻り、他のフィルターが引き継ぐ)
+            (pid === 0x12 && (
+                this._provideEventId !== null ||
+                (this._parseEIT && (this._epg !== undefined || status.epg[this._targetNetworkId] !== true))
+            )) ||
+            pid === 0x14 ||
+            this._parsePids.has(pid)
+        ) {
+            parsingBuffers.push(source.subarray(offset, offset + PACKET_SIZE));
+        }
 
-            // parse
-            if (pid === 0) {
-                const targetStart = packet[7] + 4;
-                if (targetStart + 4 > 188) {
-                    // out of range. this packet is broken.
-                    if (this.streamInfo[pid]) {
-                        ++this.streamInfo[pid].drop;
-                    }
-                    continue; // drop
-                }
-                if (this._patCRC.compare(packet, targetStart, targetStart + 4) !== 0) {
-                    packet.copy(this._patCRC, 0, targetStart, targetStart + 4);
-                    parsingBuffers.push(packet);
-                }
-            } else if (
-                (pid === 0x12 && (this._parseEIT || this._provideEventId !== null)) ||
-                pid === 0x14 ||
-                this._parsePids.has(pid)
-            ) {
-                parsingBuffers.push(packet);
-            }
+        if (this._ready === false && (pid === 0x12 || this._provideEventId === null)) {
+            return;
+        }
+        if (this._providePids !== null && this._providePids.has(pid) === false) {
+            return;
+        }
 
-            if (this._ready === false && (pid === 0x12 || this._provideEventId === null)) {
-                continue;
-            }
-            if (this._providePids !== null && this._providePids.has(pid) === false) {
-                continue;
-            }
-
-            // PAT (0) rewriting
-            if (pid === 0 && this._pmtPid !== -1) {
-                packet = Buffer.from(packet);
-                this._patsec.copy(packet, 5, 0);
-            }
-
-            // packet counter
-            if (this.streamInfo[pid] === undefined) {
-                this.streamInfo[pid] = {
+        // packet counter
+        let info = this._lastInfo;
+        if (pid !== this._lastInfoPid) {
+            info = this.streamInfo[pid];
+            if (info === undefined) {
+                info = this.streamInfo[pid] = {
                     packet: 0,
                     drop: 0
                 };
             }
-            ++this.streamInfo[pid].packet;
+            this._lastInfoPid = pid;
+            this._lastInfo = info;
+        }
+        ++info.packet;
 
-            this._buffer.push(packet);
+        if (pid === 0 && this._ready) {
+            this._patBuffered = true;
         }
 
-        if (parsingBuffers.length !== 0) {
-            setImmediate(() => {
-                if (this._closed) {
-                    return;
-                }
-                this._parser.write(parsingBuffers);
-                parsingBuffers.length = 0;
-            });
+        // PAT (0) rewriting
+        if (pid === 0 && this._pmtPid !== -1) {
+            const packet = Buffer.allocUnsafe(PACKET_SIZE);
+            source.copy(packet, 0, offset, offset + PACKET_SIZE);
+            this._patsec.copy(packet, 5, 0);
+            this._pushRun(packet, 0);
+            return;
         }
+
+        this._pushRun(source, offset);
+    }
+
+    private _pushRun(source: Buffer, offset: number): void {
+        if (source === this._runSource && offset === this._runEnd) {
+            this._runEnd += PACKET_SIZE;
+            return;
+        }
+
+        this._flushRun();
+        this._runSource = source;
+        this._runStart = offset;
+        this._runEnd = offset + PACKET_SIZE;
+    }
+
+    private _flushRun(): void {
+        if (this._runSource === null) {
+            return;
+        }
+
+        const source = this._runSource;
+        this._buffer.push(source.subarray(this._runStart, this._runEnd));
+        this._bufferBytes += this._runEnd - this._runStart;
+        this._runSource = null;
+
+        // 参照する入力のチャンクは、同じものを 1 回だけ数える
+        // (PAT の書き換えなどで作った 1 パケットの Buffer は、間に挟まっても入力のチャンクを数え直さない)
+        if (source.length === PACKET_SIZE) {
+            this._bufferSourceBytes += PACKET_SIZE;
+        } else if (source !== this._bufferLastSource) {
+            this._bufferSourceBytes += source.length;
+            this._bufferLastSource = source;
+        }
+    }
+
+    private _writeBuffer(): void {
+        const buffer = this._buffer;
+
+        if (this._outputStarted === false) {
+            this._outputStarted = true;
+            log.debug("TSFilter: first output in %dms (serviceId=%d)", Date.now() - this._createdAt, this._provideServiceId);
+        }
+        this._patWritten = this._patBuffered;
+
+        if (buffer.length === 1) {
+            this._output.write(buffer[0]);
+        } else if (this._bufferBytes * 2 >= this._bufferSourceBytes && this._output.writableLength < MAX_PENDING_BYTES_WITHOUT_COPY) {
+            // 入力のチャンクの半分以上を出力し、送信待ちが少ない場合は、コピーせずにまとめて書き出す
+            // (送信の遅いストリームが入力のチャンクを抱え込まないよう、送信待ちが多い場合はコピーする)
+            this._output.cork();
+            for (const run of buffer) {
+                this._output.write(run);
+            }
+            this._output.uncork();
+        } else {
+            this._output.write(Buffer.concat(buffer, this._bufferBytes));
+        }
+
+        buffer.length = 0;
+        this._bufferBytes = 0;
+        this._bufferSourceBytes = 0;
+        this._bufferLastSource = null;
+        this._bufferRetainedCount = 0;
     }
 
     private _onPAT(pid: number, data: any): void {
@@ -531,7 +669,7 @@ export default class TSFilter extends EventEmitter {
         if (this._ready === false && this._provideServiceId !== null && this._provideEventId === null) {
             this._ready = true;
 
-            log.info("TSFilter#_onPMT: now ready for serviceId=%d", this._provideServiceId);
+            log.info("TSFilter#_onPMT: now ready for serviceId=%d in %dms", this._provideServiceId, Date.now() - this._createdAt);
         }
 
         if (data.program_info[0]) {
@@ -644,7 +782,7 @@ export default class TSFilter extends EventEmitter {
                 if (this._ready === false) {
                     this._ready = true;
 
-                    log.info("TSFilter#_onEIT: now ready for eventId=%d", this._provideEventId);
+                    log.info("TSFilter#_onEIT: now ready for eventId=%d in %dms", this._provideEventId, Date.now() - this._createdAt);
                 }
             } else {
                 if (this._ready) {
@@ -653,6 +791,8 @@ export default class TSFilter extends EventEmitter {
                     const eventId = this._provideEventId;
                     this._provideEventId = null;
                     setTimeout(() => {
+                        // 番組の終了までに出力すると決まっていたパケットは、保留していても書き出す
+                        this.flush();
                         this._ready = false;
                         this._provideEventId = eventId;
                         this._close();
@@ -1072,6 +1212,16 @@ export default class TSFilter extends EventEmitter {
 
         // clear output stream
         if (this._output) {
+            // 保留していた出力は、書き出せる状態なら閉じる前に書き出す
+            if (
+                this._buffer.length !== 0 &&
+                this._ready &&
+                this._output.writableEnded === false &&
+                this._output.destroyed === false &&
+                this._output.writableLength < this._output.writableHighWaterMark
+            ) {
+                this._writeBuffer();
+            }
             if (this._output.writableEnded === false) {
                 this._output.end();
             }

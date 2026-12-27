@@ -17,6 +17,8 @@ import rfdc from "rfdc";
 import ChannelItem from "./ChannelItem";
 import * as apid from "../../api";
 
+export { parseCommandForSpawn } from "./command";
+
 export interface User {
     readonly id: string;
     readonly priority: number;
@@ -51,6 +53,35 @@ export const channelTypes: apid.ChannelType[] = ["GR", "BS", "CS", "SKY", "NW1",
     "NW21", "NW22", "NW23", "NW24", "NW25", "NW26", "NW27", "NW28", "NW29", "NW30",
     "NW31", "NW32", "NW33", "NW34", "NW35", "NW36", "NW37", "NW38", "NW39", "NW40",
     "BS4K", "CS4K"];
+
+export class WhereQueryError extends Error {
+    readonly code = "WHERE_QUERY";
+    readonly status = 400;
+
+    constructor() {
+        super("$where is not allowed");
+        this.name = "WhereQueryError";
+    }
+}
+
+export function rejectWhere(query: unknown, seen?: WeakSet<object>): void {
+    if (query === null || typeof query !== "object") {
+        return;
+    }
+
+    const visited = seen || new WeakSet<object>();
+    if (visited.has(query)) {
+        return;
+    }
+    visited.add(query);
+
+    for (const key in query) {
+        if (key === "$where") {
+            throw new WhereQueryError();
+        }
+        rejectWhere((query as { [key: string]: unknown })[key], visited);
+    }
+}
 
 export const deepClone = rfdc();
 
@@ -114,6 +145,31 @@ export function sleep(ms: number): Promise<void> {
     });
 }
 
+const JSON_ARRAY_CHUNK_LENGTH = 32 * 1024;
+
+/** 配列を連結した JSON 配列を、全体を 1 つの文字列にせず一定の長さごとに文字列化する */
+export function* stringifyJSONArray(...arrays: readonly unknown[][]): Generator<string> {
+    let chunk = "[";
+    let first = true;
+    for (const array of arrays) {
+        for (const item of array) {
+            const json = JSON.stringify(item);
+            // JSON にできない要素 (undefined や関数) は、従来 (yieldable-json) と同じく出力しない
+            // (要素の中にある配列では、JSON.stringify と同じく null になる)
+            if (json === undefined) {
+                continue;
+            }
+            chunk += (first ? "" : ",") + json;
+            first = false;
+            if (chunk.length >= JSON_ARRAY_CHUNK_LENGTH) {
+                yield chunk;
+                chunk = "";
+            }
+        }
+    }
+    yield chunk + "]";
+}
+
 export function getTimeFromMJD(buffer: Uint8Array | Buffer): number {
     const mjd = (buffer[0] << 8) | buffer[1];
     const h = (buffer[2] >> 4) * 10 + (buffer[2] & 0x0F);
@@ -135,48 +191,4 @@ export function replaceCommandTemplate(template: string, vars: Record<string, st
     return template.replace(/<([a-z0-9\-_\.]+)>/gi, (match, key) => {
         return vars[key] !== undefined ? String(vars[key]) : "";
     });
-}
-
-export function parseCommandForSpawn(cmdString: string): { command: string; args: string[] } {
-    let inQuote = false;
-    let quoteChar = "";
-    let current = "";
-    const parts: string[] = [];
-
-    // Parse the command string character by character
-    for (let i = 0; i < cmdString.length; i++) {
-        const char = cmdString[i];
-
-        if ((char === `"` || char === `'`) && (!inQuote || char === quoteChar)) {
-            // Toggle quote state if we encounter a quote character
-            inQuote = !inQuote;
-            quoteChar = inQuote ? char : "";
-        } else if (char === " " && !inQuote) {
-            // Space outside of quotes indicates a new part
-            if (current) {
-                parts.push(current);
-                current = "";
-            }
-        } else {
-            // Add character to the current part
-            current += char;
-        }
-    }
-
-    // Add the last part if there is one
-    if (current) {
-        parts.push(current);
-    }
-
-    if (parts.length === 0) {
-        throw new Error("Invalid command string");
-    }
-
-    // First part is the command, the rest are arguments
-    const result: { command: string; args: string[] } = {
-        command: parts[0],
-        args: parts.slice(1)
-    };
-
-    return result;
 }

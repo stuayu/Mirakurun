@@ -1,5 +1,6 @@
 import ChannelItem from "./ChannelItem";
 import * as apid from "../../api";
+export { parseCommandForSpawn } from "./command";
 export interface User {
     readonly id: string;
     readonly priority: number;
@@ -26,14 +27,16 @@ export interface StreamInfo {
     };
 }
 export declare const channelTypes: apid.ChannelType[];
+export declare class WhereQueryError extends Error {
+    readonly code = "WHERE_QUERY";
+    readonly status = 400;
+    constructor();
+}
+export declare function rejectWhere(query: unknown, seen?: WeakSet<object>): void;
 export declare const deepClone: <T>(input: T) => T;
 export declare function updateObject<T, U>(target: T, input: U): boolean;
 export declare function sleep(ms: number): Promise<void>;
+export declare function stringifyJSONArray(...arrays: readonly unknown[][]): Generator<string>;
 export declare function getTimeFromMJD(buffer: Uint8Array | Buffer): number;
 export declare function getTimeFromBCD24(buffer: Uint8Array | Buffer): number;
 export declare function replaceCommandTemplate(template: string, vars: Record<string, string | number>): string;
-export declare function parseCommandForSpawn(cmdString: string): {
-    command: string;
-    args: string[];
-};
-export {};
